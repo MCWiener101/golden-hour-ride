@@ -10,6 +10,18 @@
   canvas#c { display: block; width: 100vw; height: 100vh; }
   #loading { position: fixed; inset: 0; display: grid; place-items: center; background: #0b0a09;
     letter-spacing: .18em; text-transform: uppercase; font-size: 12px; color: #cdb99a; transition: opacity .8s; }
+  #loading.q { place-items: end center; padding-bottom: 11vh; box-sizing: border-box; }   /* the words below have the middle */
+  /* A few words on first arriving. They fade in over the dark while the valley is built, stay on over the first of the ride, then go. */
+  #quote { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 0 7vw; text-align: center; cursor: pointer;
+    background: radial-gradient(ellipse 70% 55% at 50% 50%, rgba(11,10,9,.5), rgba(11,10,9,0) 72%);
+    opacity: 0; animation: quote-in 1.6s .25s ease-out forwards; transition: opacity 1.1s ease-in; -webkit-tap-highlight-color: transparent; }
+  #quote.out { animation: none; opacity: 0; pointer-events: none; }
+  #quote.gone { transition-duration: .35s; }
+  #quote blockquote { margin: 0; max-width: 21em; font: italic 400 clamp(22px, 3.5vw, 44px)/1.3 'EB Garamond', 'Iowan Old Style', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif;
+    color: #efe4d2; text-shadow: 0 1px 18px rgba(0,0,0,.6), 0 0 2px rgba(0,0,0,.35); text-wrap: balance; }
+  #quote cite { display: block; margin-top: 1.5em; font: 500 12px/1.2 -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif; letter-spacing: .18em; text-transform: uppercase; color: #ffd39a; }
+  @keyframes quote-in { from { opacity: 0; } to { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) { #quote { animation-duration: .01s; animation-delay: 0s; } }
   #hud { position: fixed; left: 30px; bottom: 26px; display: flex; gap: 26px;
     text-shadow: 0 1px 12px rgba(0,0,0,.55); font-variant-numeric: tabular-nums; pointer-events: none; }
   #hud div { text-align: left; min-width: 70px; }
@@ -219,6 +231,32 @@
 </div>
 <div id="credit"></div>
 <div id="loading">Building the valley…</div>
+<div id="quote"><blockquote>“Ride as much or as little, or as long or as short as you feel. But ride.”<cite>Eddy Merckx</cite></blockquote></div>
+<script>
+// The quote is for arriving, not for every reload: changing course or season reloads the page, so it shows once per visit.
+// Any tap or key sends it away. Otherwise it waits to be read, and to be seen over the road, before it goes.
+(() => {
+  const q = document.getElementById('quote'), KEY = 'ghr-quote';
+  let seen = false; try { seen = !!sessionStorage.getItem(KEY); sessionStorage.setItem(KEY, '1'); } catch (e) {}
+  if (seen || /[?&]noquote\b/.test(location.search)) { q.remove(); window.quoteReady = () => {}; return; }
+  document.getElementById('loading').classList.add('q');
+  const t0 = performance.now(); let timer = 0, done = false;
+  const leave = fast => {
+    if (done) return; done = true; clearTimeout(timer);
+    removeEventListener('keydown', onKey, true);
+    q.classList.add('out'); if (fast) q.classList.add('gone');
+    setTimeout(() => q.remove(), 1200);
+  };
+  const onKey = e => {
+    if (e.metaKey || e.ctrlKey || e.altKey || ['Shift', 'Control', 'Alt', 'Meta', 'Tab'].includes(e.key)) return;
+    e.stopImmediatePropagation(); leave(true);                // the key skips the quote and does nothing else
+  };
+  addEventListener('keydown', onKey, true);
+  q.addEventListener('pointerdown', () => leave(true));
+  // called at the first frame of the ride: at least 6.5 s on screen in all, and 3.5 s of that over the scene
+  window.quoteReady = () => { if (!done) timer = setTimeout(leave, Math.max(3500, 6500 - (performance.now() - t0))); };
+})();
+</script>
 
 <script type="module">
 import * as THREE from 'three';
@@ -3673,7 +3711,7 @@ function tick() {
   }
 
   composer.render();
-  if (first) { first = false; $('loading').style.opacity = 0; setTimeout(() => $('loading').remove(), 900); }
+  if (first) { first = false; $('loading').style.opacity = 0; setTimeout(() => $('loading').remove(), 900); window.quoteReady(); }
   requestAnimationFrame(tick);
 }
 tick();
