@@ -192,6 +192,7 @@
 <canvas id="c"></canvas>
 <div id="hud">
   <div id="h-power"><b id="h-pw">220</b><span id="h-pwl">avg watts</span><span id="h-pwn" hidden></span></div>
+  <div id="h-cad" hidden><b id="h-ca">—</b><span>rpm</span></div>
   <div><b id="h-sp">0:00</b><span>time</span></div>
   <div><b id="h-gr">0.0</b><span>gradient %</span></div>
   <div><b id="h-di">0.00</b><span>km</span></div>
@@ -250,6 +251,7 @@
         <button class="row" id="logbtn" title="Distance you have ridden, kept in this browser"><span class="k">Ride log</span></button>
         <button class="row" id="obc" title="Connect Zwift Ride handlebars directly, or another controller through the BikeControl app. Shift: gears on a trainer, power without. Left and right: skip. Select and back: change the weather."><span class="k" id="obck">Connect controller</span></button>
         <button class="row" id="clean" title="Hide everything on screen (or say “hide”). Press H, click, or say “show” to bring it back"><span class="k">Hide everything</span><span class="v"><kbd>H</kbd></span></button>
+        <div class="row" title="Shows how fast you are pedalling, in revolutions a minute, with the numbers at the bottom left. It needs a trainer that sends cadence; until one does, it shows a dash."><span class="k">Cadence on screen</span><button class="switch" id="cadsw" role="switch" aria-checked="false" aria-label="Cadence on screen"></button></div>
         <div class="row" title="For putting your ride on YouTube or Twitch with streaming software such as OBS. Gathers the numbers into one strip, leaves the bottom right clear for your camera, and hides the buttons while you ride."><span class="k">Streaming view</span><button class="switch" id="stream" role="switch" aria-checked="false" aria-label="Streaming view"></button></div>
         <div class="row" id="snrow" hidden><span class="k">Name</span><input id="sname" type="text" maxlength="24" placeholder="Shown to viewers" aria-label="Your name, shown to viewers"></div>
       </div>
@@ -3415,10 +3417,10 @@ const bngToLatLon = (E, N) => {
 };
 const rideFile = () => {
   const iso = t => new Date(t).toISOString().replace(/\.\d+Z$/, 'Z'), pts = st.track, t0 = pts[0][0];
-  const body = pts.map(([t, x, y, z, d, v, w]) => {
+  const body = pts.map(([t, x, y, z, d, v, w, c]) => {
     let pos = '';
     if (real && real.origin) { const [la, lo] = bngToLatLon(real.origin[0] + x, real.origin[1] - z); pos = `<Position><LatitudeDegrees>${la.toFixed(6)}</LatitudeDegrees><LongitudeDegrees>${lo.toFixed(6)}</LongitudeDegrees></Position>`; }
-    return `<Trackpoint><Time>${iso(t)}</Time>${pos}<AltitudeMeters>${y.toFixed(1)}</AltitudeMeters><DistanceMeters>${d.toFixed(1)}</DistanceMeters>`
+    return `<Trackpoint><Time>${iso(t)}</Time>${pos}<AltitudeMeters>${y.toFixed(1)}</AltitudeMeters><DistanceMeters>${d.toFixed(1)}</DistanceMeters>${c == null ? '' : `<Cadence>${Math.min(254, c)}</Cadence>`}`   // cadence only where the trainer sent it
       + `<Extensions><ns3:TPX><ns3:Speed>${v.toFixed(2)}</ns3:Speed><ns3:Watts>${Math.round(w)}</ns3:Watts></ns3:TPX></Extensions></Trackpoint>`;
   }).join('\n');
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -3581,9 +3583,51 @@ function bikeDataPower(d) {
   if (f & 0x20) o += 2;
   return o + 2 <= d.byteLength ? d.getInt16(o, true) : null;
 }
+// Cadence (bit 2) in the same packet, in half revolutions a minute, after speed and average speed. Null when it is not there.
+function bikeDataCadence(d) {
+  if (d.byteLength < 2) return null;
+  const f = d.getUint16(0, true);
+  if (!(f & 0x04)) return null;
+  let o = 2;
+  if (!(f & 0x01)) o += 2;
+  if (f & 0x02) o += 2;
+  return o + 2 <= d.byteLength ? d.getUint16(o, true) / 2 : null;
+}
+// Cycling Power Measurement: the crank revolution data (bit 5) is a count of crank turns and the time of the last one, in 1/1024 s.
+// Cadence is the turns between two packets over the time between them. A packet with no new turn keeps the last cadence,
+// until three seconds without one says the pedals have stopped. Returns null when the trainer sends no crank data.
+const crank = { n: -1, t: 0, at: 0, rpm: 0 };
+function powerCadence(d) {
+  if (d.byteLength < 4) return null;
+  const f = d.getUint16(0, true);
+  if (!(f & 0x20)) return null;
+  let o = 4;
+  if (f & 0x01) o += 1;
+  if (f & 0x04) o += 2;
+  if (f & 0x10) o += 6;
+  if (o + 4 > d.byteLength) return null;
+  const n = d.getUint16(o, true), t = d.getUint16(o + 2, true), now = performance.now();
+  if (crank.n >= 0) {
+    const dn = (n - crank.n) & 0xFFFF, dt = (t - crank.t) & 0xFFFF;
+    if (dn && dt) { const r = dn * 60 * 1024 / dt; if (r < 250) crank.rpm = r; crank.at = now; }
+    else if (now - crank.at > 3000) crank.rpm = 0;
+  } else crank.at = now;
+  crank.n = n; crank.t = t;
+  return crank.rpm;
+}
+// FE-C over BLE (Tacx) also sends the trainer's data pages: page 25 (0x19), Specific Trainer Data, carries cadence in its third byte.
+const FEC_READ = '6e40fec2-b5a3-f393-e0a9-e50e24dcca9e';
+const fecCadence = d => d.byteLength >= 7 && d.getUint8(0) === 0xA4 && d.getUint8(4) === 0x19 && d.getUint8(6) !== 0xFF ? d.getUint8(6) : null;
+// A trainer may report cadence more than one way. The first way heard keeps it, unless it goes quiet for three seconds.
+const cadIn = (rpm, src) => {
+  if (rpm === null) return;
+  const now = performance.now();
+  if (src !== bike.cadSrc && now - bike.cadAt < 3000) return;
+  bike.cadSrc = src; bike.cadAt = now; bike.cad = rpm;
+};
 const OP_CONTROL = 0x00, OP_SIM = 0x11, OP_REPLY = 0x80, OP_OK = 0x01;
 // bike.point is set while a trainer takes the gradient; bike.write(gradePct) sends it one, by FTMS or by FE-C
-const bike = { dev: null, known: null, point: null, write: null, busy: false, sent: 0, at: 0, fails: 0, timer: 0, tries: 0 };
+const bike = { dev: null, known: null, point: null, write: null, busy: false, sent: 0, at: 0, fails: 0, timer: 0, tries: 0, cad: 0, cadAt: 0, cadSrc: '' };
 // How much of the road's gradient the trainer is asked to feel. Half by default, like most indoor games,
 // so a 10 % climb pedals like 5 %; descents count half again. ?hills=100 gives the full gradient, ?hills=0 none.
 const HILLS_KEY = 'golden-hour-ride-hills';         // kept in this browser; ?hills= sets it for one visit
@@ -3615,6 +3659,16 @@ const setGear = n => {
   bike.at = 0; if (bike.point) sendGrade();        // tell the trainer now, not on the next quarter-second tick
   return 'Gear ' + GEAR;
 };
+// Cadence on screen: off unless switched on in Settings, and kept in this browser
+const CAD_KEY = 'golden-hour-ride-cadence';
+let cadOn = (() => { try { return localStorage.getItem(CAD_KEY) === '1'; } catch { return false; } })();
+const setCad = on => {
+  cadOn = !!on; $('cadsw').setAttribute('aria-checked', cadOn);
+  try { localStorage.setItem(CAD_KEY, cadOn ? '1' : '0'); } catch {}
+};
+$('cadsw').addEventListener('click', () => setCad(!cadOn));
+setCad(cadOn);
+st.setCad = setCad;                                 // for testing
 const TRAINER_KEY = 'golden-hour-ride-trainer';     // the last trainer used: { id, name }, kept in this browser
 const lastTrainer = () => { try { return JSON.parse(localStorage.getItem(TRAINER_KEY)) || null; } catch { return null; } };
 const btLabel = () => {
@@ -3722,30 +3776,44 @@ async function useTrainer(dev) {
   catch (err) { try { dev.gatt.disconnect(); } catch {} throw err; }
   // Power comes from the Cycling Power service when the trainer has it; some trainers and smart bikes only
   // report it inside FTMS's Indoor Bike Data, so that is the fallback.
-  let ch, read;
+  let ch, read, cadence;
   try {
     ch = await (await server.getPrimaryService('cycling_power')).getCharacteristic('cycling_power_measurement');
-    read = d => d.getInt16(2, true);
+    read = d => d.getInt16(2, true); cadence = powerCadence; crank.n = -1; crank.rpm = 0;
   } catch (err) {
-    try { ch = await (await server.getPrimaryService(FTMS)).getCharacteristic(FTMS_BIKE); read = bikeDataPower; }
+    try { ch = await (await server.getPrimaryService(FTMS)).getCharacteristic(FTMS_BIKE); read = bikeDataPower; cadence = bikeDataCadence; }
     catch (err2) { try { dev.gatt.disconnect(); } catch {} throw new Error('no power'); }
   }
   await ch.startNotifications();
   ch.addEventListener('characteristicvaluechanged', e => {
+    cadIn(cadence(e.target.value), 'power');
     const w = read(e.target.value); if (w === null) return;   // an Indoor Bike Data packet without power in it
     st.trainer = true; bike.heard = performance.now(); if (w >= PEDAL_W) bike.pedalled = bike.heard; setTarget(w);
   });
   if (!watched.has(dev)) {
     watched.add(dev);
     dev.addEventListener('gattserverdisconnected', () => {
-      st.trainer = false; clearInterval(bike.timer); bike.dev = bike.point = null; btLabel();
+      st.trainer = false; clearInterval(bike.timer); bike.dev = bike.point = null; bike.cadAt = 0; btLabel();
       rejoin(dev);
     });
   }
   bike.dev = bike.known = dev; bike.tries = 0; bike.since = performance.now(); bike.heard = 0; $('bt').title = dev.name || '';
   try { localStorage.setItem(TRAINER_KEY, JSON.stringify({ id: dev.id, name: dev.name || '' })); } catch {}
   await ftmsStart(server);
+  if (cadence === powerCadence) await cadenceToo(server);
   if (dev.gatt.connected) btLabel();
+}
+
+// Power read from the Cycling Power service may come without crank data. Then cadence can still come from FTMS's Indoor Bike Data,
+// or from the FE-C pages a Tacx sends. Both are listened to if the trainer has them; nothing is lost if it has neither.
+async function cadenceToo(server) {
+  for (const [svc, chr, parse, src] of [[FTMS, FTMS_BIKE, bikeDataCadence, 'ftms'], [FEC, FEC_READ, fecCadence, 'fec']]) {
+    try {
+      const c = await within((await within(server.getPrimaryService(svc), 3000)).getCharacteristic(chr), 3000);
+      c.addEventListener('characteristicvaluechanged', e => cadIn(parse(e.target.value), src));
+      await within(c.startNotifications(), 3000);
+    } catch (err) {}
+  }
 }
 
 // the trainer dropped out (out of range, asleep, a blip): try it again a few times before giving up
@@ -4734,7 +4802,8 @@ function tick() {
   else {
     st.dist += st.v * dt; st.time += dt; st.work += st.power * dt; if (pose.t.y > 0) st.climb += pose.t.y * st.v * dt;
     if (st.time - st.sampled >= 1 && st.track.length < 43200) {          // one point a second for the ride file, up to twelve hours
-      st.sampled = st.time; st.track.push([Date.now(), pose.p.x, pose.p.y, pose.p.z, st.dist, st.v, st.power]);
+      const cad = bike.dev && performance.now() - bike.cadAt < 4000 ? Math.round(bike.cad) : null;   // with the ride's cadence when the trainer sends it, whether or not it is on screen
+      st.sampled = st.time; st.track.push([Date.now(), pose.p.x, pose.p.y, pose.p.z, st.dist, st.v, st.power, cad]);
     }
   }
   st.s = (st.s + st.v * dt) % LEN;
@@ -4805,10 +4874,12 @@ function tick() {
     $('h-sp').textContent = clockTime(st.time);
     $('h-gr').textContent = (grade >= 0 ? '+' : '') + grade.toFixed(1);
     $('h-di').textContent = (st.dist / 1000).toFixed(2);
+    const cad = bike.dev && performance.now() - bike.cadAt < 4000 ? Math.round(bike.cad) : null;   // a dash until the trainer sends cadence
+    $('h-cad').hidden = !cadOn; if (cadOn) $('h-ca').textContent = cad === null ? '—' : cad;
     if (st.stream && st.stream.on) {                         // the strip for viewers: who and where, then how it is going
       $('sb-a').textContent = [st.stream.name, st.place, 'Lap ' + lap.n].filter(Boolean).join(' · ');
       const g = $('lg-n').textContent, tg = !$('lapgap').hidden && g !== '—' ? (g[0] === '+' ? g.slice(1) + ' ahead of ' : g[0] === '−' ? g.slice(1) + ' behind ' : 'level with ') + $('lg-l').textContent : '';
-      $('sb-b').textContent = [st.power.toFixed(0) + ' W', (st.v * 3.6).toFixed(0) + ' km/h', (grade >= 0 ? '+' : '') + grade.toFixed(1) + ' %', tg].filter(Boolean).join(' · ');
+      $('sb-b').textContent = [st.power.toFixed(0) + ' W', (st.v * 3.6).toFixed(0) + ' km/h', (grade >= 0 ? '+' : '') + grade.toFixed(1) + ' %', cadOn && cad !== null ? cad + ' rpm' : '', tg].filter(Boolean).join(' · ');
     }
     $('h-gear').hidden = $('gearrow').hidden = $('hills').hidden = !bike.point; // gears and hills only mean something while a trainer is taking the gradient
     $('h-pacer').hidden = !pacer.on; if (pacer.on) $('h-gap').textContent = gapText();
