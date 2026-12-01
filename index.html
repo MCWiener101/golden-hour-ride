@@ -3655,10 +3655,17 @@ function simParams(gradePct) {
   return d;
 }
 
-// about once a second, or sooner when the gradient has moved by more than 0.5 %
+// about once a second, or sooner when the gradient has moved by more than 0.5 %.
+// A trainer with a motor (the Tacx NEO) spins its flywheel by itself on a descent, as if the hill were pulling you down it,
+// and on the flat lets it coast as long as a real bike would (a minute or so from riding speed). While you pedal that feels
+// right; once you stop (no power for two seconds, or none yet) the flywheel would run on with nobody on the pedals. So then
+// the trainer is told a gentle climb, and the flywheel winds down in a few seconds; the road comes back as you pedal again.
+const COAST_AFTER = 2000, PEDAL_W = 20, COAST_GRADE = 8;
 async function sendGrade() {
   const hill = Math.max(-20, Math.min(20, grade)) * (grade > 0 ? HILLS : HILLS * 0.5);
-  const now = performance.now(), g = Math.max(-20, Math.min(20, hill + (GEAR - GEAR_MID) * GEAR_STEP)), wait = now - bike.at;
+  const now = performance.now(), wait = now - bike.at;
+  let g = Math.max(-20, Math.min(20, hill + (GEAR - GEAR_MID) * GEAR_STEP));
+  if (now - (bike.pedalled || 0) > COAST_AFTER) g = Math.max(g, COAST_GRADE);
   if (!bike.point || bike.busy || wait < 250 || (wait < 1000 && Math.abs(g - bike.sent) <= 0.5)) return;
   bike.busy = true; bike.at = now;
   const point = bike.point;
@@ -3726,7 +3733,7 @@ async function useTrainer(dev) {
   await ch.startNotifications();
   ch.addEventListener('characteristicvaluechanged', e => {
     const w = read(e.target.value); if (w === null) return;   // an Indoor Bike Data packet without power in it
-    st.trainer = true; bike.heard = performance.now(); setTarget(w);
+    st.trainer = true; bike.heard = performance.now(); if (w >= PEDAL_W) bike.pedalled = bike.heard; setTarget(w);
   });
   if (!watched.has(dev)) {
     watched.add(dev);
