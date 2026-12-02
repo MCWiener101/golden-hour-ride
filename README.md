@@ -1,6 +1,7 @@
 # Golden Hour Ride
 
 A proof-of-concept indoor cycling ride that runs in the browser (Three.js, one `index.html`).
+This is a fork to enhance the capabilities - especially for Tacx trainers.
 
 Live: https://golden-hour-ride.space.fast/ · Leckhampton loop: https://golden-hour-ride.space.fast/?course=leckhampton · The Four Seasons: https://golden-hour-ride.space.fast/?season=autumn · Atlantic Coast: https://golden-hour-ride.space.fast/?theme=coast
 
